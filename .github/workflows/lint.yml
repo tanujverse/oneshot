@@ -1,0 +1,52 @@
+name: Lint
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check (PowerShell 7)
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\setup.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) {
+            $errors | ForEach-Object { Write-Host "::error file=setup.ps1,line=$($_.Extent.StartLineNumber)::$($_.Message)" }
+            exit 1
+          }
+          Write-Host 'setup.ps1 parses OK in PowerShell 7'
+
+      - name: Syntax check (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\setup.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) {
+            $errors | ForEach-Object { Write-Host "::error file=setup.ps1,line=$($_.Extent.StartLineNumber)::$($_.Message)" }
+            exit 1
+          }
+          Write-Host 'setup.ps1 parses OK in Windows PowerShell 5.1'
+
+      - name: PSScriptAnalyzer (errors only)
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path .\setup.ps1 -Severity Error
+          $issues | Format-Table -AutoSize
+          if ($issues) { exit 1 }
+          Write-Host 'No analyzer errors'
+
+      - name: Validate apps.json
+        shell: pwsh
+        run: |
+          $json = Get-Content .\apps.json -Raw | ConvertFrom-Json
+          $bad = @($json.apps | Where-Object { -not $_.name -or -not $_.id })
+          if ($bad.Count) { Write-Host "::error file=apps.json::Every app needs a name and an id"; exit 1 }
+          $dupes = @($json.apps.id | Group-Object | Where-Object Count -gt 1)
+          if ($dupes.Count) { Write-Host "::error file=apps.json::Duplicate ids: $($dupes.Name -join ', ')"; exit 1 }
+          Write-Host "apps.json OK - $($json.apps.Count) apps"
