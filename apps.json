@@ -1,0 +1,27 @@
+{
+  "_comment": "OneShot app list. Add or remove entries freely. 'id' is the winget package ID (find it with: winget search <name>). 'scope' is optional: 'user' or 'machine'.",
+  "version": 1,
+  "apps": [
+    { "name": "7-Zip",                     "id": "7zip.7zip" },
+    { "name": "Antigravity IDE",           "id": "Google.AntigravityIDE" },
+    { "name": "Claude Desktop",            "id": "Anthropic.Claude" },
+    { "name": "Discord",                   "id": "Discord.Discord" },
+    { "name": "DroidCam Client",           "id": "dev47apps.DroidCam" },
+    { "name": "Epic Games Launcher",       "id": "EpicGames.EpicGamesLauncher" },
+    { "name": "Everything (search)",       "id": "voidtools.Everything" },
+    { "name": "Google Chrome",             "id": "Google.Chrome" },
+    { "name": "Internet Download Manager", "id": "Tonec.InternetDownloadManager" },
+    { "name": "Logitech G HUB",            "id": "Logitech.GHUB" },
+    { "name": "MediaInfo",                 "id": "MediaArea.MediaInfo.GUI" },
+    { "name": "Parsec",                    "id": "Parsec.Parsec" },
+    { "name": "Plex",                      "id": "Plex.Plex" },
+    { "name": "Plex HTPC",                 "id": "Plex.PlexHTPC" },
+    { "name": "Proton VPN",                "id": "Proton.ProtonVPN" },
+    { "name": "ShareX",                    "id": "ShareX.ShareX" },
+    { "name": "Steam",                     "id": "Valve.Steam" },
+    { "name": "Tailscale",                 "id": "tailscale.tailscale" },
+    { "name": "VLC media player",          "id": "VideoLAN.VLC" },
+    { "name": "VS Code (User installer)",  "id": "Microsoft.VisualStudioCode", "scope": "user" },
+    { "name": "WinRAR",                    "id": "RARLab.WinRAR" }
+  ]
+}
