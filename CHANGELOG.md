@@ -2,6 +2,12 @@
 
 All notable changes to OneShot are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-11
+
+- Added Git, GitHub Desktop and Spotify to the app list (24 apps)
+- OneShot now lives at `tanujsaini.com/oneshot`
+
+
 ## [1.0.0] - 2026-12-11
 
 First release.
