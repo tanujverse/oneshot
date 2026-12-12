@@ -45,8 +45,8 @@ jobs:
         shell: pwsh
         run: |
           $json = Get-Content .\apps.json -Raw | ConvertFrom-Json
-          $bad = @($json.apps | Where-Object { -not $_.name -or -not $_.id })
-          if ($bad.Count) { Write-Host "::error file=apps.json::Every app needs a name and an id"; exit 1 }
-          $dupes = @($json.apps.id | Group-Object | Where-Object Count -gt 1)
+          $bad = @($json.apps | Where-Object { -not $_.name -or (-not $_.id -and -not ($_.github -and $_.asset)) })
+          if ($bad.Count) { Write-Host "::error file=apps.json::Every app needs a name plus an id, or github + asset"; exit 1 }
+          $dupes = @($json.apps | Where-Object id | ForEach-Object id | Group-Object | Where-Object Count -gt 1)
           if ($dupes.Count) { Write-Host "::error file=apps.json::Duplicate ids: $($dupes.Name -join ', ')"; exit 1 }
           Write-Host "apps.json OK - $($json.apps.Count) apps"

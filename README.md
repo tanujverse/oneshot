@@ -58,7 +58,15 @@ The app list is a separate file, so you can make OneShot yours without touching 
    ```json
    { "name": "Spotify", "id": "Spotify.Spotify" }
    ```
-   Add `"scope": "user"` or `"scope": "machine"` if you need a specific install type.
+   Optional extras:
+   - `"scope": "user"` or `"scope": "machine"` for a specific install type
+   - Apps whose installer refuses to run as Administrator (like Spotify) are retried automatically as your normal user.
+
+   **Not on winget?** Point OneShot at the app's GitHub releases instead:
+   ```json
+   { "name": "rustyfiles", "github": "gelenmedya/rustyfiles", "asset": "rustyfiles-win-Setup.exe" }
+   ```
+   `asset` is the release file name (`*` wildcards allowed). Add `"args": "--silent"` if the installer has a silent switch. These apps are marked "from GitHub, not verified by winget" in the picker.
 3. Find winget IDs with:
    ```powershell
    winget search spotify

@@ -200,7 +200,7 @@
     }
 
     function Install-WingetApp {
-        param([string]$Name, [string]$Id, [string]$Scope, [string]$Section = 'Apps')
+        param([string]$Name, [string]$Id, [string]$Scope, [bool]$RunAsUser = $false, [string]$Section = 'Apps')
         $W = $State.Winget
         Write-Log "Installing $Name ($Id)" STEP
 
@@ -211,8 +211,19 @@
                    '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         if ($Scope) { $wArgs += @('--scope', $Scope) }
 
-        & $W @wArgs
-        $code = $LASTEXITCODE
+        if ($RunAsUser) {
+            $code = Invoke-WingetAsUser -WingetArgs $wArgs -Id $Id
+        }
+        else {
+            & $W @wArgs
+            $code = $LASTEXITCODE
+            # 0x8A150056 = this installer refuses to run as Administrator (e.g. Spotify).
+            # Retry automatically as the signed-in user without admin rights.
+            if ($code -eq -1978335146) {
+                Write-Log "  $Name can't install as Administrator - retrying as your normal user" WARN
+                $code = Invoke-WingetAsUser -WingetArgs $wArgs -Id $Id
+            }
+        }
 
         switch ($code) {
             0           { Add-Result $Section $Name 'OK' }
@@ -220,7 +231,56 @@
             -1978335189 { Add-Result $Section $Name 'SKIP' 'already up to date' }       # 0x8A15002B
             -1978334967 { Add-Result $Section $Name 'OK' 'restart needed to finish'     # 0x8A150109
                           $State.Reboot = $true }
+            -1978335215 { Add-Result $Section $Name 'FAIL' 'installer changed since winget last checked it - skipped for safety, try again later' }  # 0x8A150011 hash mismatch
             default     { Add-Result $Section $Name 'FAIL' ("winget exit code $code (0x{0:X8})" -f $code) }
+        }
+    }
+
+    function Invoke-WingetAsUser {
+        # Some installers (e.g. Spotify) refuse to run as Administrator.
+        # This runs winget as the signed-in user WITHOUT admin rights, using a
+        # one-time scheduled task, waits for it, and returns winget's exit code.
+        param([string[]]$WingetArgs, [string]$Id)
+
+        $user = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+        if (-not $user) { $user = "$env:USERDOMAIN\$env:USERNAME" }
+
+        # Use the winget alias from that user's profile when we can find it
+        $exe = $State.Winget
+        $profilePath = (Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue |
+                        Where-Object { $_.LocalPath -and $_.LocalPath.EndsWith('\' + $user.Split('\')[-1]) } |
+                        Select-Object -First 1).LocalPath
+        if ($profilePath) {
+            $alias = Join-Path $profilePath 'AppData\Local\Microsoft\WindowsApps\winget.exe'
+            if (Test-Path $alias) { $exe = $alias }
+        }
+
+        $taskName = 'OneShot-' + ($Id -replace '[^A-Za-z0-9]', '')
+        Write-Log "  running as $user without admin rights (this installer requires it)" INFO
+        try {
+            $action    = New-ScheduledTaskAction -Execute $exe -Argument ($WingetArgs -join ' ')
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+
+            $started = Get-Date
+            Start-ScheduledTask -TaskName $taskName
+            Start-Sleep -Seconds 3
+            do {
+                Start-Sleep -Seconds 2
+                $task = Get-ScheduledTask -TaskName $taskName
+                $info = Get-ScheduledTaskInfo -TaskName $taskName
+                $done = ($task.State -ne 'Running' -and $task.State -ne 'Queued' -and $info.LastRunTime -ge $started.AddSeconds(-5))
+            } until ($done -or ((Get-Date) - $started).TotalMinutes -gt 30)
+
+            return [int]$info.LastTaskResult
+        }
+        catch {
+            Write-Log "  could not start the non-admin install: $($_.Exception.Message)" WARN
+            return -1
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         }
     }
 
@@ -553,6 +613,35 @@
         finally { Remove-Item $exe -Force -ErrorAction SilentlyContinue }
     }
 
+    function Install-GithubApp {
+        # For apps that are not on winget: downloads the newest release file from GitHub and runs it.
+        # apps.json: { "name": "...", "github": "owner/repo", "asset": "file-name-*.exe", "args": "--silent" }
+        param([string]$Name, [string]$Repo, [string]$Asset, [string]$InstallerArgs)
+        Write-Log "Installing $Name (GitHub: $Repo)" STEP
+
+        if (Test-InstalledByName "$Name*") { Add-Result 'Apps' $Name 'SKIP' 'already installed'; return }
+
+        $file = $null
+        try {
+            $rel   = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing -UserAgent $UA -ErrorAction Stop
+            # (note: PowerShell variable names ignore case, so this must not be called $asset)
+            $relFile = $rel.assets | Where-Object { $_.name -like $Asset } | Select-Object -First 1
+            if (-not $relFile) { throw "no file matching '$Asset' in release $($rel.tag_name)" }
+
+            $file = Join-Path $WorkDir $relFile.name
+            Write-Log "  downloading $($relFile.name) from release $($rel.tag_name)"
+            Save-WebFile $relFile.browser_download_url $file
+
+            if ($InstallerArgs) { $p = Start-Process -FilePath $file -ArgumentList $InstallerArgs -Wait -PassThru }
+            else                { $p = Start-Process -FilePath $file -Wait -PassThru }
+
+            if ($p.ExitCode -eq 0) { Add-Result 'Apps' $Name 'OK' "release $($rel.tag_name) from GitHub" }
+            else                   { Add-Result 'Apps' $Name 'FAIL' "installer exit code $($p.ExitCode)" }
+        }
+        catch { Add-Result 'Apps' $Name 'FAIL' $_.Exception.Message }
+        finally { if ($file) { Remove-Item $file -Force -ErrorAction SilentlyContinue } }
+    }
+
     function Install-IntelDsa {
         Install-WingetApp -Name 'Intel Driver & Support Assistant' -Id 'Intel.IntelDriverAndSupportAssistant' -Section 'Drivers'
         $last = $Results[$Results.Count - 1]
@@ -603,7 +692,8 @@
         $lstApps.CheckOnClick = $true
         foreach ($a in $Apps) {
             $txt = $a.name
-            if ($InstalledIds.ContainsKey($a.id.ToLower())) { $txt += '   (installed)' }
+            if ($a.PSObject.Properties['github']) { $txt += '   (from GitHub, not verified by winget)' }
+            elseif ($InstalledIds.ContainsKey($a.id.ToLower())) { $txt += '   (installed)' }
             [void]$lstApps.Items.Add($txt, $false)
         }
         $tApps.Controls.Add($lstApps)
@@ -866,7 +956,9 @@
             $raw = Get-WebText $Config.AppsUrl
             Write-Log "App list: $($Config.AppsUrl)"
         }
-        $Apps = @(($raw | ConvertFrom-Json).apps | Where-Object { $_.name -and $_.id } | Sort-Object name)
+        $Apps = @(($raw | ConvertFrom-Json).apps |
+                  Where-Object { $_.name -and ($_.id -or ($_.PSObject.Properties['github'] -and $_.asset)) } |
+                  Sort-Object name)
     }
     catch {
         Write-Log "Could not load the app list: $($_.Exception.Message)" FAIL
@@ -929,7 +1021,16 @@
         foreach ($a in $Sel.Apps) {
             $scope = $null
             if ($a.PSObject.Properties['scope']) { $scope = [string]$a.scope }
-            Install-WingetApp -Name $a.name -Id $a.id -Scope $scope
+            $asUser = $false
+            if ($a.PSObject.Properties['runAsUser']) { $asUser = [bool]$a.runAsUser }
+            if ($a.PSObject.Properties['github']) {
+                $instArgs = $null
+                if ($a.PSObject.Properties['args']) { $instArgs = [string]$a.args }
+                Install-GithubApp -Name $a.name -Repo $a.github -Asset $a.asset -InstallerArgs $instArgs
+            }
+            else {
+                Install-WingetApp -Name $a.name -Id $a.id -Scope $scope -RunAsUser $asUser
+            }
         }
     }
 

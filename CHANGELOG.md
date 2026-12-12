@@ -2,6 +2,14 @@
 
 All notable changes to OneShot are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0]
+
+- Added Visual C++ Redistributable x64 and x86
+- Added rustyfiles (installed from GitHub releases) - 27 apps total
+- New: apps that aren't on winget can be installed from GitHub releases (`github` + `asset` in apps.json)
+- Fixed: apps that refuse to install as Administrator (like Spotify) now retry automatically as the normal user
+- Clearer message when an installer fails winget's safety check (hash mismatch)
+
 ## [1.1.0] - 2026-12-11
 
 - Added Git, GitHub Desktop and Spotify to the app list (24 apps)
