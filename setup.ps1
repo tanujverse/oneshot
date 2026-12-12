@@ -28,7 +28,7 @@
     #  CONFIG - if you fork OneShot, change these two URLs to your own
     # =========================================================================
     $Config = @{
-        Version   = '1.1.0'
+        Version   = '1.2.0'
         ScriptUrl = 'https://tanujsaini.com/oneshot'      # where setup.ps1 is served
         AppsUrl   = 'https://tanujsaini.com/oneshot/apps.json'  # where apps.json is served
     }
