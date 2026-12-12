@@ -2,7 +2,7 @@
 
 All notable changes to OneShot are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [1.2.0]
+## [1.2.0] -2026-12-12
 
 - Added Visual C++ Redistributable x64 and x86
 - Added rustyfiles (installed from GitHub releases) - 27 apps total
