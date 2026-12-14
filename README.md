@@ -16,9 +16,9 @@ OneShot opens a small window with three tabs. **Nothing is ticked by default, an
 
 | Tab | What you can do |
 |---|---|
-| **Apps** | Tick apps from the list (Steam, Discord, VS Code, Chrome, ...). Apps already on the PC are marked `(installed)` and skipped. Installed silently with [winget](https://learn.microsoft.com/windows/package-manager/winget/). |
+| **Apps** | A table of apps: tick **Install** for what you want, and **Custom setup** on any app whose own installer you want to see (to pick its folder and options). Apps already on the PC say *Installed* and are skipped. Installs come from [winget](https://learn.microsoft.com/windows/package-manager/winget/), the Microsoft Store (installed last, with a sign-in check first) or GitHub releases. |
 | **Drivers** | Only shows the graphics cards found in your PC.<br>**NVIDIA**: Game Ready or Studio, latest or one of the last 10 versions, optional clean install, optional NVIDIA App.<br>**AMD**: AMD's official auto-detect installer (latest).<br>**Intel**: Intel Driver & Support Assistant (latest). |
-| **Windows tweaks** | **Remove bloatware**: scans first and lists only what is on *your* PC.<br>**Power plan**: High Performance or Ultimate Performance.<br>**Update all apps**: runs `winget upgrade --all` at the end. |
+| **Windows tweaks** | **Remove bloatware**: scans first and lists only what is on *your* PC.<br>**Power plan**: switch to Windows' built-in High Performance plan.<br>**Update all apps**: runs `winget upgrade --all` at the end. |
 
 It runs in this order: bloatware -> power plan -> apps -> drivers -> update all. Then it shows a summary and asks if you want to restart.
 
@@ -62,6 +62,12 @@ The app list is a separate file, so you can make OneShot yours without touching 
    - `"scope": "user"` or `"scope": "machine"` for a specific install type
    - Apps whose installer refuses to run as Administrator (like Spotify) are retried automatically as your normal user.
 
+   **Microsoft Store apps** work too. Add `"source": "msstore"` and use the Store ID:
+   ```json
+   { "name": "WhatsApp", "id": "9NKSQGP7F2NH", "source": "msstore" }
+   ```
+   Find Store IDs with `winget search whatsapp --source msstore`.
+
    **Not on winget?** Point OneShot at the app's GitHub releases instead:
    ```json
    { "name": "rustyfiles", "github": "gelenmedya/rustyfiles", "asset": "rustyfiles-win-Setup.exe" }
@@ -85,7 +91,7 @@ You can also run it locally without hosting: download the repo, then run `setup.
 | An app failed | Check the log, then try `winget install --id <ID> --exact` by hand to see the full error. |
 | NVIDIA version list didn't load | OneShot opens NVIDIA's driver page instead. This uses the same lookup as NVIDIA's own website; if NVIDIA changes it, please open an issue. |
 | AMD installer didn't download | AMD's site sometimes blocks scripts. OneShot opens AMD's driver page so you can download it manually. |
-| Ultimate Performance failed | Some laptops (Modern Standby) only allow the Balanced plan. |
+| High Performance failed | Some laptops (Modern Standby) only allow the Balanced plan. |
 | Standard (non-admin) Windows account | If someone else types the admin password at the UAC prompt, per-user apps (Discord, VS Code User, Claude) install into *that admin's* account. Run OneShot from an admin account instead. |
 
 ## Project files

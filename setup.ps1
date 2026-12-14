@@ -28,7 +28,7 @@
     #  CONFIG - if you fork OneShot, change these two URLs to your own
     # =========================================================================
     $Config = @{
-        Version   = '1.2.0'
+        Version   = '1.3.0'
         ScriptUrl = 'https://tanujsaini.com/oneshot'      # where setup.ps1 is served
         AppsUrl   = 'https://tanujsaini.com/oneshot/apps.json'  # where apps.json is served
     }
@@ -70,6 +70,23 @@
 
     try { $Host.UI.RawUI.WindowTitle = "OneShot $($Config.Version) (Administrator)" } catch { }
 
+    # Turn off QuickEdit for this window only: otherwise a mouse click starts a text
+    # selection and Windows freezes the script (and its downloads) until Enter/Esc.
+    try {
+        Add-Type -Namespace OneShot -Name Console -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int h);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint m);
+'@ -ErrorAction Stop
+        $hIn  = [OneShot.Console]::GetStdHandle(-10)   # STD_INPUT_HANDLE
+        $mode = 0
+        if ([OneShot.Console]::GetConsoleMode($hIn, [ref]$mode)) {
+            # clear ENABLE_QUICK_EDIT_MODE (0x40), keep ENABLE_EXTENDED_FLAGS (0x80) so the change sticks
+            [void][OneShot.Console]::SetConsoleMode($hIn, (($mode -band (-bnot 0x40)) -bor 0x80))
+        }
+    }
+    catch { }
+
     # =========================================================================
     #  2. LOGGING + RESULTS
     # =========================================================================
@@ -80,7 +97,7 @@
     New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
     $Results = New-Object System.Collections.Generic.List[object]
-    $State   = @{ Reboot = $false; Winget = $null }
+    $State   = @{ Reboot = $false; Winget = $null; InstalledIds = @{}; Interactive = $false; Gui = $true; Quit = $false; StoreSkip = $false; LastOutput = '' }
 
     function Write-Log {
         param([string]$Message, [ValidateSet('INFO', 'STEP', 'OK', 'SKIP', 'WARN', 'FAIL')][string]$Level = 'INFO')
@@ -182,32 +199,33 @@
     }
 
     function Get-InstalledWingetIds {
-        # One 'winget export' is much faster than one 'winget list' per app.
+        # One 'winget export' (run in the background during the scan) replaces a 'winget list' per app.
+        param([string]$Tmp)
         $ids = @{}
-        $tmp = Join-Path $WorkDir "export-$PID.json"
-        & $State.Winget export -o $tmp --accept-source-agreements --disable-interactivity *> $null
-        if (Test-Path $tmp) {
+        if (Test-Path $Tmp) {
             try {
-                $json = Get-Content $tmp -Raw | ConvertFrom-Json
+                $json = Get-Content $Tmp -Raw | ConvertFrom-Json
                 foreach ($src in $json.Sources) {
                     foreach ($pkg in $src.Packages) { $ids[$pkg.PackageIdentifier.ToLower()] = $true }
                 }
             }
             catch { }
-            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            Remove-Item $Tmp -Force -ErrorAction SilentlyContinue
         }
         return $ids
     }
 
     function Install-WingetApp {
-        param([string]$Name, [string]$Id, [string]$Scope, [bool]$RunAsUser = $false, [string]$Section = 'Apps')
-        $W = $State.Winget
+        param([string]$Name, [string]$Id, [string]$Scope, [bool]$RunAsUser = $false, [string]$Section = 'Apps', [string]$Source = 'winget')
         Write-Log "Installing $Name ($Id)" STEP
 
-        & $W list --id $Id --exact --accept-source-agreements --disable-interactivity *> $null
-        if ($LASTEXITCODE -eq 0) { Add-Result $Section $Name 'SKIP' 'already installed'; return }
+        # Already found by the scan? Skip without asking winget again (saves seconds per app).
+        if ($State.InstalledIds -and $State.InstalledIds.ContainsKey($Id.ToLower())) {
+            Add-Result $Section $Name 'SKIP' 'already installed'; return
+        }
 
-        $wArgs = @('install', '--id', $Id, '--exact', '--silent', '--source', 'winget',
+        $mode  = $(if ($State.Interactive) { '--interactive' } else { '--silent' })
+        $wArgs = @('install', '--id', $Id, '--exact', $mode, '--source', $Source,
                    '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         if ($Scope) { $wArgs += @('--scope', $Scope) }
 
@@ -215,13 +233,27 @@
             $code = Invoke-WingetAsUser -WingetArgs $wArgs -Id $Id
         }
         else {
-            & $W @wArgs
-            $code = $LASTEXITCODE
+            $code = Invoke-WingetQuiet -WingetArgs $wArgs -Name $Name
+            # 0x8A150014 = no package found. With --exact, winget also matches upper/lower case,
+            # so a wrongly-cased ID in apps.json fails; retry once without --exact.
+            if ($code -eq -1978335212) {
+                Write-Log "  '$Id' not found with exact case - retrying" WARN
+                $code = Invoke-WingetQuiet -WingetArgs @($wArgs | Where-Object { $_ -ne '--exact' }) -Name $Name
+            }
             # 0x8A150056 = this installer refuses to run as Administrator (e.g. Spotify).
             # Retry automatically as the signed-in user without admin rights.
             if ($code -eq -1978335146) {
                 Write-Log "  $Name can't install as Administrator - retrying as your normal user" WARN
                 $code = Invoke-WingetAsUser -WingetArgs $wArgs -Id $Id
+            }
+        }
+
+        # The Store refused because nobody is signed in: ask, then retry once
+        if ($Source -eq 'msstore' -and $code -ne 0 -and $State.LastOutput -match 'store account|acquisition') {
+            switch (Request-StoreSignIn $Name) {
+                'retry' { $code = Invoke-WingetQuiet -WingetArgs $wArgs -Name $Name }
+                'skip'  { $State.StoreSkip = $true; Add-Result $Section $Name 'SKIP' 'needs a Microsoft Store sign-in'; return }
+                default { $State.Quit = $true; Add-Result $Section $Name 'SKIP' 'stopped by you'; return }
             }
         }
 
@@ -234,6 +266,34 @@
             -1978335215 { Add-Result $Section $Name 'FAIL' 'installer changed since winget last checked it - skipped for safety, try again later' }  # 0x8A150011 hash mismatch
             default     { Add-Result $Section $Name 'FAIL' ("winget exit code $code (0x{0:X8})" -f $code) }
         }
+    }
+
+    function Invoke-WingetQuiet {
+        # Runs winget behind a small spinner instead of its raw output.
+        # If it fails, the last lines of winget's output are saved in the log for troubleshooting.
+        param([string[]]$WingetArgs, [string]$Name)
+        $out = Join-Path $WorkDir 'winget-out.txt'
+        $p = Start-Process -FilePath $State.Winget -ArgumentList $WingetArgs -NoNewWindow -PassThru `
+                          -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+        $null = $p.Handle   # needed so ExitCode can be read later
+        $spin = '|/-\'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $k = 0
+        while (-not $p.HasExited) {
+            $what = $(if ($State.Interactive) { "waiting for $Name setup window" } else { "installing $Name" })
+            Write-Host ("`r    {0} {1}... {2:N0}s   " -f $spin[$k % 4], $what, $sw.Elapsed.TotalSeconds) -NoNewline -ForegroundColor DarkCyan
+            Start-Sleep -Milliseconds 150
+            $k++
+        }
+        $p.WaitForExit()
+        Write-Host ("`r" + (' ' * 75) + "`r") -NoNewline
+        $code = $p.ExitCode
+        if ($code -ne 0 -and (Test-Path $out)) {
+            Get-Content $out -Tail 15 | Where-Object { $_.Trim() } | ForEach-Object { Add-Content -Path $LogFile -Value "    winget: $_" -ErrorAction SilentlyContinue }
+        }
+        $State.LastOutput = $(if (Test-Path $out) { Get-Content $out -Raw } else { '' })
+        Remove-Item $out, "$out.err" -Force -ErrorAction SilentlyContinue
+        return $code
     }
 
     function Invoke-WingetAsUser {
@@ -416,28 +476,35 @@
     #  6. POWER PLAN
     # =========================================================================
     function Set-PowerPlan {
-        param([ValidateSet('High', 'Ultimate')][string]$Plan)
-        $baseGuid = @{ High = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'; Ultimate = 'e9a42b02-d5df-448d-aa00-03f14749eb61' }[$Plan]
-        $label    = @{ High = 'High performance'; Ultimate = 'Ultimate Performance' }[$Plan]
-        Write-Log "Setting power plan: $label" STEP
+        # Uses Windows' own built-in "High performance" plan (always the same GUID on every PC).
+        param([ValidateSet('High')][string]$Plan = 'High')
+        $builtIn = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+        $label   = 'Power plan: High performance'
+        Write-Log 'Setting power plan: High performance (Windows built-in)' STEP
 
-        $guid = $null
-        foreach ($line in (& powercfg.exe /list)) {
-            if ($line -match 'GUID:\s*([0-9a-fA-F-]{36})\s*\((.+?)\)') {
-                if ($Matches[1] -eq $baseGuid -or $Matches[2].Trim() -eq $label) { $guid = $Matches[1]; break }
+        & powercfg.exe /setactive $builtIn 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            # Some PCs hide the built-in plan. Bring it back from Windows' own template,
+            # reusing an earlier copy if one exists so we never pile up duplicates.
+            $guid = $null
+            foreach ($line in (& powercfg.exe /list)) {
+                if ($line -match 'GUID:\s*([0-9a-fA-F-]{36})\s*\((.+?)\)' -and $Matches[2].Trim() -eq 'High performance') { $guid = $Matches[1]; break }
             }
+            if (-not $guid) {
+                $out = (& powercfg.exe -duplicatescheme $builtIn 2>&1) | Out-String
+                if ($out -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $guid = $Matches[1] }
+            }
+            if ($guid) { & powercfg.exe /setactive $guid 2>&1 | Out-Null }
         }
-        if (-not $guid) {
-            $out = (& powercfg.exe -duplicatescheme $baseGuid 2>&1) | Out-String
-            if ($out -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $guid = $Matches[1] }
+
+        # Check what Windows actually has active now, instead of trusting exit codes
+        $active = (& powercfg.exe /getactivescheme) | Out-String
+        if ($active -match $builtIn -or $active -match 'High performance') {
+            Add-Result 'Tweaks' $label 'OK' 'active now'
         }
-        if (-not $guid) {
-            Add-Result 'Tweaks' "Power plan: $label" 'FAIL' 'not available on this PC (some laptops only allow Balanced)'
-            return
+        else {
+            Add-Result 'Tweaks' $label 'FAIL' 'Windows would not switch (many laptops only allow Balanced)'
         }
-        & powercfg.exe /setactive $guid
-        if ($LASTEXITCODE -eq 0) { Add-Result 'Tweaks' "Power plan: $label" 'OK' 'active now' }
-        else                     { Add-Result 'Tweaks' "Power plan: $label" 'FAIL' "powercfg exit code $LASTEXITCODE" }
     }
 
     # =========================================================================
@@ -473,9 +540,9 @@
         $name = ($GpuName -replace '^NVIDIA\s+', '').Trim()
         try {
             [xml]$xml = Get-WebText 'https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=3'
-            $hit = $xml.LookupValueSearch.LookupValues.LookupValue |
-                   Where-Object { $_.Name -eq $name } | Select-Object -First 1
-            if ($hit) { return [string]$hit.Value }
+            $hit = $xml.SelectNodes('//*[Name and Value]') |
+                   Where-Object { $_.Name.Trim() -eq $GpuName.Trim() -or $_.Name.Trim() -eq $name } | Select-Object -First 1
+            if ($hit) { return [string]$hit.Value.Trim() }
         }
         catch { Write-Log "NVIDIA product lookup failed: $($_.Exception.Message)" WARN }
 
@@ -525,7 +592,7 @@
     }
 
     function Install-NvidiaDriver {
-        param($Driver, [bool]$Clean)
+        param($Driver, [bool]$Clean, [bool]$Custom)
         $label = "NVIDIA $($Driver.Type) driver $($Driver.Version)"
         $dir   = Join-Path $WorkDir 'nvidia'
         $exe   = Join-Path $dir "nvidia-$($Driver.Version).exe"
@@ -537,6 +604,15 @@
             Write-Log "Downloading $label (around 700-900 MB, please wait)" STEP
             Save-WebFile $Driver.Url $exe
 
+            if ($Custom) {
+                # NVIDIA's own installer: choose Custom (Advanced) there to pick components or a clean install
+                Write-Log '  Opening the NVIDIA installer - pick "Custom (Advanced)" there to choose components.' STEP
+                $p = Start-Process -FilePath $exe -Wait -PassThru
+                if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1) { Add-Result 'Drivers' $label 'OK' 'installed with NVIDIA installer'; $State.Reboot = $true }
+                else { Add-Result 'Drivers' $label 'FAIL' "NVIDIA installer closed with exit code $($p.ExitCode)" }
+                return
+            }
+
             $7z = Get-7Zip
             if (-not $7z) { throw 'could not find or install 7-Zip to unpack the driver' }
 
@@ -544,7 +620,7 @@
             Write-Log 'Unpacking driver' STEP
             & $7z x -y -bso0 -bsp0 "-o$out" $exe 'Display.Driver' 'HDAudio' 'NVI2' 'PhysX' 'EULA.txt' 'ListDevices.txt' 'setup.cfg' 'setup.exe' | Out-Null
             $setup = Join-Path $out 'setup.exe'
-            if (-not (Test-Path $setup)) { throw 'unpacking failed (setup.exe missing)' }
+            if (-not (Test-Path $setup)) { throw "unpacking failed (7-Zip exit code $LASTEXITCODE)" }
 
             # Remove references to files we did not unpack
             $cfg = Join-Path $out 'setup.cfg'
@@ -558,12 +634,22 @@
             switch ($p.ExitCode) {
                 0       { Add-Result 'Drivers' $label 'OK' }
                 1       { Add-Result 'Drivers' $label 'OK' 'restart needed to finish'; $State.Reboot = $true }
-                default { Add-Result 'Drivers' $label 'FAIL' "setup exit code $($p.ExitCode)" }
+                default { throw "silent install failed (setup exit code $($p.ExitCode))" }
             }
         }
         catch {
-            Add-Result 'Drivers' $label 'FAIL' $_.Exception.Message
-            Start-Process 'https://www.nvidia.com/en-us/drivers/'
+            Write-Log "  $($_.Exception.Message)" WARN
+            if (Test-Path $exe) {
+                # Plan B: run NVIDIA's own full installer so the user can finish it by hand
+                Write-Log '  Opening the NVIDIA installer - choose "NVIDIA Graphics Driver" and click through it.' WARN
+                $p = Start-Process -FilePath $exe -Wait -PassThru
+                if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 1) { Add-Result 'Drivers' $label 'OK' 'installed with NVIDIA installer'; $State.Reboot = $true }
+                else { Add-Result 'Drivers' $label 'FAIL' "NVIDIA installer exit code $($p.ExitCode)" }
+            }
+            else {
+                Add-Result 'Drivers' $label 'FAIL' $_.Exception.Message
+                Start-Process 'https://www.nvidia.com/en-us/drivers/'
+            }
         }
         finally {
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -632,7 +718,7 @@
             Write-Log "  downloading $($relFile.name) from release $($rel.tag_name)"
             Save-WebFile $relFile.browser_download_url $file
 
-            if ($InstallerArgs) { $p = Start-Process -FilePath $file -ArgumentList $InstallerArgs -Wait -PassThru }
+            if ($InstallerArgs -and -not $State.Interactive) { $p = Start-Process -FilePath $file -ArgumentList $InstallerArgs -Wait -PassThru }
             else                { $p = Start-Process -FilePath $file -Wait -PassThru }
 
             if ($p.ExitCode -eq 0) { Add-Result 'Apps' $Name 'OK' "release $($rel.tag_name) from GitHub" }
@@ -648,6 +734,89 @@
         if ($last.Status -ne 'FAIL') {
             Write-Log 'Opening Intel DSA - click Download/Install next to your graphics driver there.' INFO
             Start-Process 'https://www.intel.com/content/www/us/en/support/detect.html'
+        }
+    }
+
+    # =========================================================================
+    #  7b. MICROSOFT STORE SIGN-IN CHECK
+    # =========================================================================
+    function Show-Choice {
+        # A small light dialog with one button per choice; returns the text of the clicked button.
+        # Falls back to a numbered question in the console when the window can't open.
+        param([string]$Title, [string]$Message, [string[]]$Choices)
+        if ($State.Gui) {
+            try {
+                $font   = New-Object System.Drawing.Font('Segoe UI', 9.5)
+                $widths = @($Choices | ForEach-Object { [math]::Max(96, [System.Windows.Forms.TextRenderer]::MeasureText($_, $font).Width + 36) })
+                $dlgW   = [math]::Max(460, ($widths | Measure-Object -Sum).Sum + 8 * ($Choices.Count - 1) + 40)
+                $dlg = New-Object System.Windows.Forms.Form
+                $dlg.Text = $Title
+                $dlg.ClientSize = New-Object System.Drawing.Size($dlgW, 210)
+                $dlg.StartPosition = 'CenterScreen'
+                $dlg.FormBorderStyle = 'FixedDialog'
+                $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+                $dlg.TopMost = $true
+                $dlg.BackColor = [System.Drawing.Color]::White
+                $dlg.Font = $font
+                $msgLbl = New-Object System.Windows.Forms.Label
+                $msgLbl.Location = New-Object System.Drawing.Point(20, 18)
+                $msgLbl.Size = New-Object System.Drawing.Size(($dlgW - 40), 120)
+                $msgLbl.Text = $Message
+                $msgLbl.ForeColor = [System.Drawing.Color]::FromArgb(24, 24, 27)
+                $dlg.Controls.Add($msgLbl)
+                $script:oneShotChoice = $Choices[-1]
+                $x = $dlgW - 20
+                for ($i = $Choices.Count - 1; $i -ge 0; $i--) {
+                    $w = $widths[$i]
+                    $x -= $w
+                    $b = New-Object System.Windows.Forms.Button
+                    $b.Text = $Choices[$i]
+                    $b.Location = New-Object System.Drawing.Point($x, 156)
+                    $b.Size = New-Object System.Drawing.Size($w, 34)
+                    $b.FlatStyle = 'Flat'
+                    $b.Cursor = 'Hand'
+                    if ($i -eq 0) {
+                        $b.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 27); $b.ForeColor = [System.Drawing.Color]::White
+                        $b.FlatAppearance.BorderSize = 0
+                    }
+                    else {
+                        $b.BackColor = [System.Drawing.Color]::White
+                        $b.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(229, 229, 234)
+                    }
+                    $b.Add_Click({ $script:oneShotChoice = $this.Text; $dlg.Close() })
+                    $dlg.Controls.Add($b)
+                    $x -= 8
+                }
+                [void]$dlg.ShowDialog()
+                $dlg.Dispose()
+                return $script:oneShotChoice
+            }
+            catch { }
+        }
+        Write-Host "`n$Message" -ForegroundColor Yellow
+        for ($i = 0; $i -lt $Choices.Count; $i++) { Write-Host ('  {0}. {1}' -f ($i + 1), $Choices[$i]) }
+        $n = 0
+        do { [void][int]::TryParse((Read-Host 'Choose a number'), [ref]$n) } until ($n -ge 1 -and $n -le $Choices.Count)
+        return $Choices[$n - 1]
+    }
+
+    function Request-StoreSignIn {
+        # Called only when the Microsoft Store refused an install for lack of a signed-in account.
+        # Returns 'retry', 'skip' (skip all Store apps) or 'quit'.
+        param([string]$Name)
+        Write-Log "  Microsoft Store says $Name needs a signed-in account" WARN
+        $msg = "The Microsoft Store needs you to be signed in to install $Name.`n`n" +
+               "Sign in and OneShot will try again, or skip the Store apps, or quit."
+        switch (Show-Choice 'Microsoft Store sign-in' $msg @('Sign in and retry', 'Skip Store apps', 'Quit')) {
+            'Sign in and retry' {
+                Start-Process 'ms-windows-store://home'
+                $done = Show-Choice 'Microsoft Store sign-in' ("The Microsoft Store is open.`n`nClick your profile picture at the top and sign in, " +
+                                                              "then come back here and click 'I have signed in'.") @('I have signed in', 'Skip Store apps')
+                if ($done -eq 'I have signed in') { return 'retry' }
+                return 'skip'
+            }
+            'Skip Store apps' { return 'skip' }
+            default           { return 'quit' }
         }
     }
 
@@ -670,59 +839,235 @@
             $c
         }
 
+        # ---------------- Colours: light and minimal, one accent ----------------
+        $cBg     = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        $cCard   = [System.Drawing.Color]::FromArgb(247, 247, 249)
+        $cHover  = [System.Drawing.Color]::FromArgb(240, 240, 244)
+        $cLine   = [System.Drawing.Color]::FromArgb(229, 229, 234)
+        $cText   = [System.Drawing.Color]::FromArgb(24, 24, 27)
+        $cMuted  = [System.Drawing.Color]::FromArgb(113, 113, 122)
+        $cAccent = [System.Drawing.Color]::FromArgb(37, 99, 235)
+        $cAccHi  = [System.Drawing.Color]::FromArgb(63, 63, 70)
+        $cWarn   = [System.Drawing.Color]::FromArgb(194, 65, 12)
+        $fUi     = New-Object System.Drawing.Font('Segoe UI', 9.5)
+        $fBold   = New-Object System.Drawing.Font('Segoe UI Semibold', 10)
+
         $form = New-Object System.Windows.Forms.Form
         $form.Text            = "OneShot $($Config.Version)"
-        $form.ClientSize      = New-Object System.Drawing.Size(560, 620)
+        $form.ClientSize      = New-Object System.Drawing.Size(560, 704)
         $form.StartPosition   = 'CenterScreen'
         $form.FormBorderStyle = 'FixedDialog'
         $form.MaximizeBox     = $false
-        $form.Font            = New-Object System.Drawing.Font('Segoe UI', 9)
+        $form.Font            = $fUi
         $form.TopMost         = $true
+        $form.BackColor       = $cBg
+        $form.ForeColor       = $cText
 
-        $tabs = New-Ctl 'TabControl' 10 10 540 550
-        $form.Controls.Add($tabs)
 
-        # ---------------- Apps tab ----------------
-        $tApps = New-Object System.Windows.Forms.TabPage
-        $tApps.Text = 'Apps'
-        $tabs.TabPages.Add($tApps)
+        # ---------------- Header: name, version, one thin rule ----------------
+        $lblTitle = New-Ctl 'Label' 14 12 300 34 'OneShot'
+        $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 18)
+        $lblTitle.ForeColor = $cText
+        $lblTitle.Tag = 'keep'
+        $form.Controls.Add($lblTitle)
+        $lblSub = New-Ctl 'Label' 300 21 244 20 "v$($Config.Version)  -  $env:COMPUTERNAME"
+        $lblSub.TextAlign = 'MiddleRight'
+        $lblSub.ForeColor = $cMuted
+        $lblSub.Tag = 'keep'
+        $form.Controls.Add($lblSub)
+        $rule = New-Ctl 'Panel' 0 60 560 1
+        $rule.BackColor = $cLine
+        $rule.Tag = 'keep'
+        $form.Controls.Add($rule)
 
-        $tApps.Controls.Add((New-Ctl 'Label' 12 10 505 20 'Tick the apps to install. "(installed)" means it is already on this PC.'))
-        $lstApps = New-Ctl 'CheckedListBox' 12 34 505 430
-        $lstApps.CheckOnClick = $true
-        foreach ($a in $Apps) {
-            $txt = $a.name
-            if ($a.PSObject.Properties['github']) { $txt += '   (from GitHub, not verified by winget)' }
-            elseif ($InstalledIds.ContainsKey($a.id.ToLower())) { $txt += '   (installed)' }
-            [void]$lstApps.Items.Add($txt, $false)
+        # ---------------- Tabs: text buttons with a moving underline ----------------
+        $pages   = [ordered]@{}
+        $tabBtns = @{}
+        $underline = New-Ctl 'Panel' 16 104 100 2
+        $underline.BackColor = $cAccent
+        $underline.Tag = 'keep'
+        $form.Controls.Add($underline)
+        $showPage = {
+            param($name)
+            foreach ($k in @($pages.Keys)) {
+                $active = ($k -eq $name)
+                $pages[$k].Visible     = $active
+                $tabBtns[$k].ForeColor = $(if ($active) { $cText } else { $cMuted })
+                if ($active) {
+                    $underline.Left  = $tabBtns[$k].Left
+                    $underline.Width = $tabBtns[$k].Width
+                }
+            }
         }
-        $tApps.Controls.Add($lstApps)
+        function New-Page {
+            param([string]$Name, [int]$X, [int]$W)
+            $btn = New-Ctl 'Button' $X 70 $W 34 $Name
+            $btn.Tag = $Name
+            $btn.Add_Click({ & $showPage $this.Tag })
+            $form.Controls.Add($btn)
+            $tabBtns[$Name] = $btn
+            $page = New-Ctl 'Panel' 4 114 552 534
+            $form.Controls.Add($page)
+            $pages[$Name] = $page
+            $page
+        }
 
-        $btnAll = New-Ctl 'Button' 12 474 80 30 'All'
-        $btnAll.Add_Click({ for ($i = 0; $i -lt $lstApps.Items.Count; $i++) { $lstApps.SetItemChecked($i, $true) } })
+        # ---------------- Apps tab: a table with Install and Custom setup per app ----------------
+        $tApps = New-Page 'Apps' 16 70
+
+        $grid = New-Ctl 'DataGridView' 12 8 528 470
+        $grid.Tag = 'keep'
+        $grid.AllowUserToAddRows       = $false
+        $grid.AllowUserToDeleteRows    = $false
+        $grid.AllowUserToResizeRows    = $false
+        $grid.AllowUserToResizeColumns = $false
+        $grid.RowHeadersVisible        = $false
+        $grid.MultiSelect              = $false
+        $grid.SelectionMode            = 'FullRowSelect'
+        $grid.BorderStyle              = 'None'
+        $grid.CellBorderStyle          = 'SingleHorizontal'
+        $grid.GridColor                = $cLine
+        $grid.BackgroundColor          = $cBg
+        $grid.EnableHeadersVisualStyles = $false
+        $grid.ColumnHeadersBorderStyle = 'None'
+        $grid.ColumnHeadersHeightSizeMode = 'DisableResizing'
+        $grid.ColumnHeadersHeight      = 30
+        $grid.ColumnHeadersDefaultCellStyle.BackColor          = $cBg
+        $grid.ColumnHeadersDefaultCellStyle.ForeColor          = $cMuted
+        $grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = $cBg
+        $grid.ColumnHeadersDefaultCellStyle.Font               = $fUi
+        $grid.DefaultCellStyle.BackColor          = $cBg
+        $grid.DefaultCellStyle.ForeColor          = $cText
+        $grid.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(239, 244, 255)
+        $grid.DefaultCellStyle.SelectionForeColor = $cText
+        $grid.DefaultCellStyle.Font               = New-Object System.Drawing.Font('Segoe UI', 10)
+        $grid.RowTemplate.Height = 36
+        $grid.AutoSizeColumnsMode = 'Fill'
+
+        $colPick = New-Object System.Windows.Forms.DataGridViewCheckBoxColumn
+        $colPick.HeaderText = 'Install'; $colPick.ReadOnly = $true; $colPick.FlatStyle = 'Flat'; $colPick.AutoSizeMode = 'None'; $colPick.Width = 62
+        $colName = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+        $colName.HeaderText = 'App'; $colName.ReadOnly = $true; $colName.SortMode = 'NotSortable'
+        $colInfo = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+        $colInfo.HeaderText = 'Status'; $colInfo.ReadOnly = $true; $colInfo.SortMode = 'NotSortable'; $colInfo.AutoSizeMode = 'None'; $colInfo.Width = 120
+        $colSetup = New-Object System.Windows.Forms.DataGridViewCheckBoxColumn
+        $colSetup.HeaderText = 'Custom setup'; $colSetup.ReadOnly = $true; $colSetup.FlatStyle = 'Flat'; $colSetup.AutoSizeMode = 'None'; $colSetup.Width = 104
+        foreach ($col in @($colPick, $colName, $colInfo, $colSetup)) { [void]$grid.Columns.Add($col) }
+
+        foreach ($a in $Apps) {
+            $status = ''; $statusColor = $cMuted; $hasSetup = $true
+            if ($a.PSObject.Properties['github']) { $status = 'GitHub'; $statusColor = $cWarn }
+            elseif ($InstalledIds.ContainsKey($a.id.ToLower())) { $status = 'Installed' }
+            elseif ($a.PSObject.Properties['source'] -and $a.source -eq 'msstore') { $status = 'Store'; $statusColor = $cAccent; $hasSetup = $false }
+            $r = $grid.Rows[$grid.Rows.Add($false, $a.name, $status, $false)]
+            $r.Cells[2].Style.ForeColor = $statusColor
+            $r.Cells[2].Style.SelectionForeColor = $statusColor
+            if (-not $hasSetup) {
+                # Store apps install with no setup screens, so there is nothing to customise
+                $r.Cells[3].Tag = 'off'
+                $r.Cells[3].ToolTipText = 'Microsoft Store apps have no setup screens'
+                $r.Cells[3].Style.BackColor = $cBg
+                $r.Cells[3].Style.ForeColor = $cLine
+            }
+        }
+        $tApps.Controls.Add($grid)
+
+        # Count of ticked apps, shown at the bottom left
+        $updateCount = {
+            $n = 0
+            foreach ($row in $grid.Rows) { if ($row.Cells[0].Value -eq $true) { $n++ } }
+            $lblHint.Text = $(if ($n -gt 0) { "$n app(s) selected" } else { 'Nothing runs until you click Start.' })
+            $lblHint.ForeColor = $(if ($n -gt 0) { $cText } else { $cMuted })
+        }
+        # Big targets: a click anywhere on a row ticks Install; the Custom setup column ticks itself
+        $toggle = {
+            param([int]$RowIndex, [int]$Col)
+            if ($RowIndex -lt 0) { return }
+            $row = $grid.Rows[$RowIndex]
+            if ($Col -eq 3) {
+                if ($row.Cells[3].Tag -eq 'off') { return }
+                $row.Cells[3].Value = -not ($row.Cells[3].Value -eq $true)
+            }
+            else { $row.Cells[0].Value = -not ($row.Cells[0].Value -eq $true) }
+        }
+        $grid.Add_CellClick({ param($s, $e) & $toggle $e.RowIndex $e.ColumnIndex })
+        $grid.Add_KeyDown({
+            param($s, $e)
+            if ($e.KeyCode -eq 'Space' -and $grid.CurrentRow) { & $toggle $grid.CurrentRow.Index 0; $e.Handled = $true }
+        })
+
+        # Draw bigger, flat tick boxes (Windows' own are tiny and can't be resized)
+        $boxPen   = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(161, 161, 170), 1.5)
+        $offPen   = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(235, 235, 238), 1.5)
+        $tickPen  = New-Object System.Drawing.Pen([System.Drawing.Color]::White, 2.2)
+        $fillDark = New-Object System.Drawing.SolidBrush($cText)
+        $grid.Add_CellPainting({
+            param($s, $e)
+            if ($e.RowIndex -lt 0 -or ($e.ColumnIndex -ne 0 -and $e.ColumnIndex -ne 3)) { return }
+            $e.PaintBackground($e.CellBounds, $true)
+            $size = 18
+            $x = $e.CellBounds.X + [int](($e.CellBounds.Width - $size) / 2)
+            $y = $e.CellBounds.Y + [int](($e.CellBounds.Height - $size) / 2)
+            $g = $e.Graphics
+            $g.SmoothingMode = 'AntiAlias'
+            if ($grid.Rows[$e.RowIndex].Cells[$e.ColumnIndex].Tag -eq 'off') {
+                $g.DrawRectangle($offPen, $x, $y, $size, $size)
+            }
+            elseif ($e.Value -eq $true) {
+                $g.FillRectangle($fillDark, $x, $y, $size + 1, $size + 1)
+                $g.DrawLines($tickPen, [System.Drawing.Point[]]@(
+                    (New-Object System.Drawing.Point(($x + 4), ($y + 9))),
+                    (New-Object System.Drawing.Point(($x + 8), ($y + 13))),
+                    (New-Object System.Drawing.Point(($x + 14), ($y + 5)))))
+            }
+            else {
+                $g.DrawRectangle($boxPen, $x, $y, $size, $size)
+            }
+            $e.Handled = $true
+        })
+        $grid.Add_CellValueChanged({
+            param($s, $e)
+            if ($e.RowIndex -lt 0) { return }
+            $row = $grid.Rows[$e.RowIndex]
+            # Custom setup implies Install
+            if ($e.ColumnIndex -eq 3 -and $row.Cells[3].Value -eq $true) { $row.Cells[0].Value = $true }
+            if ($e.ColumnIndex -eq 0 -and $row.Cells[0].Value -ne $true) { $row.Cells[3].Value = $false }
+            & $updateCount
+        })
+
+        $setAll = {
+            param([bool]$On)
+            foreach ($row in $grid.Rows) { $row.Cells[0].Value = $On; if (-not $On) { $row.Cells[3].Value = $false } }
+            & $updateCount
+        }
+        $btnAll = New-Ctl 'Button' 12 488 90 32 'Select all'
+        $btnAll.Add_Click({ & $setAll $true })
         $tApps.Controls.Add($btnAll)
-        $btnNone = New-Ctl 'Button' 98 474 80 30 'None'
-        $btnNone.Add_Click({ for ($i = 0; $i -lt $lstApps.Items.Count; $i++) { $lstApps.SetItemChecked($i, $false) } })
+        $btnNone = New-Ctl 'Button' 108 488 90 32 'Clear'
+        $btnNone.Add_Click({ & $setAll $false })
         $tApps.Controls.Add($btnNone)
+        $lblSetupHint = New-Ctl 'Label' 210 494 330 22 'Custom setup opens that app''s own installer.'
+        $lblSetupHint.TextAlign = 'MiddleRight'
+        $lblSetupHint.Tag = 'keep'
+        $lblSetupHint.ForeColor = $cMuted
+        $tApps.Controls.Add($lblSetupHint)
 
         # ---------------- Drivers tab ----------------
-        $tDrv = New-Object System.Windows.Forms.TabPage
-        $tDrv.Text = 'Drivers'
-        $tabs.TabPages.Add($tDrv)
+        $tDrv = New-Page 'Drivers' 102 84
 
         $gpuNames = ($Gpu.All | ForEach-Object { $_.Name }) -join ', '
         if (-not $gpuNames) { $gpuNames = 'none found' }
-        $tDrv.Controls.Add((New-Ctl 'Label' 12 10 505 36 "Graphics found on this PC: $gpuNames"))
+        $tDrv.Controls.Add((New-Ctl 'Label' 12 10 528 36 "Graphics found on this PC: $gpuNames"))
         $y = 52
 
-        $cbNv = $null; $rbStudio = $null; $cmbNv = $null; $cbNvClean = $null; $cbNvApp = $null
+        $cbNv = $null; $rbStudio = $null; $cmbNv = $null; $cbNvClean = $null; $cbNvApp = $null; $cbNvCustom = $null
         $cbAmd = $null; $cbIntel = $null
 
         if ($Gpu.Nvidia) {
             $cur = Get-NvidiaInstalledVersion $Gpu.Nvidia
             $title = "NVIDIA - $($Gpu.Nvidia.Name)"
             if ($cur) { $title += "  (current driver $cur)" }
-            $grpNv = New-Ctl 'GroupBox' 12 $y 505 190 $title
+            $grpNv = New-Ctl 'GroupBox' 12 $y 528 214 $title
             $tDrv.Controls.Add($grpNv)
 
             $cbNv = New-Ctl 'CheckBox' 12 24 400 22 'Install NVIDIA graphics driver'
@@ -738,7 +1083,9 @@
             $grpNv.Controls.Add($cmbNv)
             $cbNvClean = New-Ctl 'CheckBox' 32 112 460 22 'Clean install (removes old driver settings and profiles)'
             $grpNv.Controls.Add($cbNvClean)
-            $cbNvApp = New-Ctl 'CheckBox' 12 150 480 22 'Install NVIDIA App (settings, overlay, driver update alerts)'
+            $cbNvCustom = New-Ctl 'CheckBox' 32 138 480 22 'Use NVIDIA''s own installer (choose components yourself)'
+            $grpNv.Controls.Add($cbNvCustom)
+            $cbNvApp = New-Ctl 'CheckBox' 12 176 480 22 'Install NVIDIA App (settings, overlay, driver update alerts)'
             $grpNv.Controls.Add($cbNvApp)
 
             $fillNv = {
@@ -757,17 +1104,20 @@
                 $cmbNv.SelectedIndex = 0
             }
             $toggleNv = {
-                foreach ($c in @($rbGr, $rbStudio, $cmbNv, $cbNvClean)) { $c.Enabled = $cbNv.Checked }
+                foreach ($c in @($rbGr, $rbStudio, $cmbNv, $cbNvCustom)) { $c.Enabled = $cbNv.Checked }
+                # NVIDIA's own installer has its own "clean installation" tick
+                $cbNvClean.Enabled = $cbNv.Checked -and -not $cbNvCustom.Checked
             }
             $rbStudio.Add_CheckedChanged($fillNv)
             $cbNv.Add_CheckedChanged($toggleNv)
+            $cbNvCustom.Add_CheckedChanged($toggleNv)
             & $fillNv
             & $toggleNv
-            $y += 200
+            $y += 224
         }
 
         if ($Gpu.Amd) {
-            $grpAmd = New-Ctl 'GroupBox' 12 $y 505 60 "AMD - $($Gpu.Amd.Name)"
+            $grpAmd = New-Ctl 'GroupBox' 12 $y 528 60 "AMD - $($Gpu.Amd.Name)"
             $tDrv.Controls.Add($grpAmd)
             $cbAmd = New-Ctl 'CheckBox' 12 24 480 22 'Install AMD Software: Adrenalin (auto-detects the right driver, latest)'
             $grpAmd.Controls.Add($cbAmd)
@@ -775,7 +1125,7 @@
         }
 
         if ($Gpu.Intel) {
-            $grpIntel = New-Ctl 'GroupBox' 12 $y 505 60 "Intel - $($Gpu.Intel.Name)"
+            $grpIntel = New-Ctl 'GroupBox' 12 $y 528 60 "Intel - $($Gpu.Intel.Name)"
             $tDrv.Controls.Add($grpIntel)
             $cbIntel = New-Ctl 'CheckBox' 12 24 480 22 'Install Intel Driver && Support Assistant (finds the latest driver)'
             $grpIntel.Controls.Add($cbIntel)
@@ -783,15 +1133,13 @@
         }
 
         if (-not ($Gpu.Nvidia -or $Gpu.Amd -or $Gpu.Intel)) {
-            $tDrv.Controls.Add((New-Ctl 'Label' 12 $y 505 40 'No NVIDIA, AMD or Intel graphics found, so there is nothing to install here.'))
+            $tDrv.Controls.Add((New-Ctl 'Label' 12 $y 528 40 'No NVIDIA, AMD or Intel graphics found, so there is nothing to install here.'))
         }
 
         # ---------------- Tweaks tab ----------------
-        $tTw = New-Object System.Windows.Forms.TabPage
-        $tTw.Text = 'Windows tweaks'
-        $tabs.TabPages.Add($tTw)
+        $tTw = New-Page 'Windows tweaks' 202 140
 
-        $grpBloat = New-Ctl 'GroupBox' 12 10 505 260 'Remove bloatware (only what was found on this PC)'
+        $grpBloat = New-Ctl 'GroupBox' 12 10 528 260 'Remove bloatware (only what was found on this PC)'
         $tTw.Controls.Add($grpBloat)
         $lstBloat = $null
         if ($Bloat.Count -gt 0) {
@@ -809,58 +1157,113 @@
             $grpBloat.Controls.Add((New-Ctl 'Label' 12 28 480 22 'No bloatware found on this PC.'))
         }
 
-        $grpPow = New-Ctl 'GroupBox' 12 278 505 110 'Power plan'
+        $grpPow = New-Ctl 'GroupBox' 12 278 528 110 'Power plan'
         $tTw.Controls.Add($grpPow)
         $rbKeep = New-Ctl 'RadioButton' 12 24 200 22 'Keep current plan'
         $rbKeep.Checked = $true
         $grpPow.Controls.Add($rbKeep)
         $rbHigh = New-Ctl 'RadioButton' 12 50 200 22 'High Performance'
         $grpPow.Controls.Add($rbHigh)
-        $rbUlt = New-Ctl 'RadioButton' 12 76 200 22 'Ultimate Performance'
-        $grpPow.Controls.Add($rbUlt)
         if ($IsLaptop) {
-            $warn = New-Ctl 'Label' 230 24 265 74 'Laptop detected: High and Ultimate drain the battery faster and run warmer. Best used while plugged in.'
-            $warn.ForeColor = [System.Drawing.Color]::DarkOrange
+            $warn = New-Ctl 'Label' 230 24 265 74 'Laptop detected: High Performance drains the battery faster and runs warmer. Best used while plugged in.'
+            $warn.ForeColor = $cWarn
+            $warn.Tag = 'keep'
             $grpPow.Controls.Add($warn)
         }
 
-        $grpUpd = New-Ctl 'GroupBox' 12 396 505 60 'Updates'
+        $grpUpd = New-Ctl 'GroupBox' 12 396 528 60 'Updates'
         $tTw.Controls.Add($grpUpd)
         $cbUpd = New-Ctl 'CheckBox' 12 24 480 22 'Update all installed apps (runs last)'
         $grpUpd.Controls.Add($cbUpd)
 
         # ---------------- Bottom bar ----------------
-        $form.Controls.Add((New-Ctl 'Label' 12 578 300 24 'Nothing runs until you click Start.'))
-        $btnStart = New-Ctl 'Button' 330 570 110 34 'Start'
-        $btnStart.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $form.Controls.Add($btnStart)
-        $btnCancel = New-Ctl 'Button' 450 570 100 34 'Cancel'
+        $rule2 = New-Ctl 'Panel' 0 652 560 1
+        $rule2.BackColor = $cLine
+        $rule2.Tag = 'keep'
+        $form.Controls.Add($rule2)
+        $lblHint = New-Ctl 'Label' 16 666 280 26 'Nothing runs until you click Start.'
+        $lblHint.TextAlign = 'MiddleLeft'
+        $lblHint.Tag = 'keep'
+        $lblHint.ForeColor = $cMuted
+        $form.Controls.Add($lblHint)
+        $btnCancel = New-Ctl 'Button' 330 662 96 34 'Cancel'
         $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
         $form.Controls.Add($btnCancel)
+        $btnStart = New-Ctl 'Button' 434 662 110 34 'Start setup'
+        $btnStart.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.Controls.Add($btnStart)
         $form.CancelButton = $btnCancel
+
+        # ---------------- One button style everywhere; hover steps up, press steps down ----------------
+        function Set-Theme {
+            param($Parent)
+            foreach ($c in $Parent.Controls) {
+                if ($c.Tag -ne 'keep') {
+                    switch ($c.GetType().Name) {
+                        'CheckedListBox' { $c.BackColor = $cCard; $c.ForeColor = $cText; $c.BorderStyle = 'None' }
+                        'ComboBox'       { $c.BackColor = $cCard; $c.ForeColor = $cText; $c.FlatStyle = 'Flat' }
+                        'Button'         { $c.FlatStyle = 'Flat'; $c.BackColor = $cCard; $c.ForeColor = $cText; $c.Cursor = 'Hand'
+                                           $c.FlatAppearance.BorderColor = $cLine
+                                           $c.FlatAppearance.MouseOverBackColor = $cHover
+                                           $c.FlatAppearance.MouseDownBackColor = $cLine }
+                        'GroupBox'       { $c.ForeColor = $cMuted }
+                        'Panel'          { $c.BackColor = $cBg }
+                        default          { $c.ForeColor = $cText }
+                    }
+                }
+                if ($c.Controls.Count -gt 0) { Set-Theme $c }
+            }
+        }
+        Set-Theme $form
+
+        # Tabs: plain text, no box; the underline marks the active one
+        foreach ($b in $tabBtns.Values) {
+            $b.BackColor = $cBg
+            $b.FlatAppearance.BorderSize = 0
+            $b.FlatAppearance.MouseOverBackColor = $cBg
+            $b.FlatAppearance.MouseDownBackColor = $cBg
+            $b.Font = $fBold
+            $b.TextAlign = 'MiddleLeft'
+            $b.Padding = New-Object System.Windows.Forms.Padding(0)
+        }
+        # The one filled button: Start setup
+        $btnStart.BackColor = $cText
+        $btnStart.ForeColor = [System.Drawing.Color]::White
+        $btnStart.Font = $fBold
+        $btnStart.FlatAppearance.BorderSize = 0
+        $btnStart.FlatAppearance.MouseOverBackColor = $cAccHi
+        $btnStart.FlatAppearance.MouseDownBackColor = $cText
+        & $showPage 'Apps'
+        $form.Add_Shown({ $grid.ClearSelection() })
 
         $result = $form.ShowDialog()
         if ($result -ne [System.Windows.Forms.DialogResult]::OK) { $form.Dispose(); return $null }
 
         # ---------------- Collect choices ----------------
         $sel = @{
-            Apps = @(); Bloat = @(); NvDriver = $null; NvOpenPage = $false; NvClean = $false; NvApp = $false
-            Amd = $false; Intel = $false; PowerPlan = 'Keep'; UpdateAll = $false
+            Apps = @(); Bloat = @(); NvDriver = $null; NvOpenPage = $false; NvClean = $false; NvCustom = $false; NvApp = $false
+            Amd = $false; Intel = $false; PowerPlan = 'Keep'; UpdateAll = $false; Custom = @{}
         }
-        $sel.Apps = @($lstApps.CheckedIndices | ForEach-Object { $Apps[[int]$_] })
+        $grid.EndEdit() | Out-Null
+        for ($i = 0; $i -lt $grid.Rows.Count; $i++) {
+            if ($grid.Rows[$i].Cells[0].Value -eq $true) {
+                $sel.Apps += $Apps[$i]
+                if ($grid.Rows[$i].Cells[3].Value -eq $true) { $sel.Custom[$Apps[$i].name] = $true }
+            }
+        }
         if ($lstBloat) { $sel.Bloat = @($lstBloat.CheckedIndices | ForEach-Object { $Bloat[[int]$_] }) }
 
         if ($cbNv -and $cbNv.Checked) {
             $list = if ($rbStudio.Checked) { $NvLists.Studio } else { $NvLists.GameReady }
             if ($list.Count -gt 0 -and $cmbNv.SelectedIndex -ge 0) { $sel.NvDriver = $list[$cmbNv.SelectedIndex] }
             else { $sel.NvOpenPage = $true }
-            $sel.NvClean = $cbNvClean.Checked
+            $sel.NvCustom = $cbNvCustom.Checked
+            $sel.NvClean  = $cbNvClean.Checked -and -not $sel.NvCustom
         }
         if ($cbNvApp) { $sel.NvApp = $cbNvApp.Checked }
         if ($cbAmd)   { $sel.Amd   = $cbAmd.Checked }
         if ($cbIntel) { $sel.Intel = $cbIntel.Checked }
         if ($rbHigh.Checked) { $sel.PowerPlan = 'High' }
-        if ($rbUlt.Checked)  { $sel.PowerPlan = 'Ultimate' }
         $sel.UpdateAll = $cbUpd.Checked
 
         $form.Dispose()
@@ -876,8 +1279,8 @@
         function Read-YesNo([string]$Question) { (Read-Host "$Question (y/N)") -match '^(y|yes)$' }
 
         $sel = @{
-            Apps = @(); Bloat = @(); NvDriver = $null; NvOpenPage = $false; NvClean = $false; NvApp = $false
-            Amd = $false; Intel = $false; PowerPlan = 'Keep'; UpdateAll = $false
+            Apps = @(); Bloat = @(); NvDriver = $null; NvOpenPage = $false; NvClean = $false; NvCustom = $false; NvApp = $false
+            Amd = $false; Intel = $false; PowerPlan = 'Keep'; UpdateAll = $false; Custom = @{}
         }
 
         Write-Host "`n--- APPS ---" -ForegroundColor Cyan
@@ -889,7 +1292,8 @@
         if ($Gpu.Nvidia) {
             if (Read-YesNo "Install latest NVIDIA Game Ready driver for $($Gpu.Nvidia.Name)?") {
                 if ($NvLists.GameReady.Count -gt 0) { $sel.NvDriver = $NvLists.GameReady[0] } else { $sel.NvOpenPage = $true }
-                $sel.NvClean = Read-YesNo 'Clean install?'
+                $sel.NvCustom = Read-YesNo 'Use NVIDIA''s own installer (choose components yourself)?'
+                if (-not $sel.NvCustom) { $sel.NvClean = Read-YesNo 'Clean install?' }
             }
             $sel.NvApp = Read-YesNo 'Install NVIDIA App?'
         }
@@ -909,29 +1313,92 @@
         else { Write-Host '  No bloatware found.' }
 
         Write-Host "`n--- POWER PLAN ---" -ForegroundColor Cyan
-        switch (Read-Host '0 = keep current, 1 = High Performance, 2 = Ultimate Performance') {
+        switch (Read-Host '0 = keep current, 1 = High Performance') {
             '1' { $sel.PowerPlan = 'High' }
-            '2' { $sel.PowerPlan = 'Ultimate' }
         }
 
         $sel.UpdateAll = Read-YesNo "`nUpdate all installed apps at the end?"
+        if ($sel.Apps.Count -gt 0) {
+            $idx = ConvertTo-IndexList (Read-Host 'Which of those should open their own setup screens? (numbers from the app list / Enter = none)') $Apps.Count
+            foreach ($x in $idx) { $sel.Custom[$Apps[$x].name] = $true }
+        }
         return $sel
     }
 
     # =========================================================================
     #  10. MAIN
     # =========================================================================
+    # Black background instead of Windows PowerShell's default blue (Clear-Host repaints the window)
+    try { $Host.UI.RawUI.BackgroundColor = 'Black'; $Host.UI.RawUI.ForegroundColor = 'Gray' } catch { }
     Clear-Host
-    Write-Host ''
-    Write-Host '   ___             ____  _           _   ' -ForegroundColor Cyan
-    Write-Host '  / _ \ _ __   ___/ ___|| |__   ___ | |_ ' -ForegroundColor Cyan
-    Write-Host ' | | | | `_ \ / _ \___ \| `_ \ / _ \| __|' -ForegroundColor Cyan
-    Write-Host ' | |_| | | | |  __/___) | | | | (_) | |_ ' -ForegroundColor Cyan
-    Write-Host '  \___/|_| |_|\___|____/|_| |_|\___/ \__|' -ForegroundColor Cyan
-    Write-Host "  v$($Config.Version) - one command, fresh PC ready" -ForegroundColor DarkGray
-    Write-Host ''
-
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+
+    # neofetch-style banner: logo on the left, this PC's info on the right.
+    # Kept under 72 columns so it never wraps in a small window.
+    $logo = @(
+        '       .-~~~~~~~-.      '
+        '     .`  .-~~~-.  `.    '
+        '    /   /  .-.  \   \   '
+        '   |   |  ( @ )  |   |  '
+        '    \   \  `-`  /   /   '
+        '     `.  `-~~~-`  .`    '
+        '       `-.......-`      '
+        '                        '
+        '                        '
+    )
+    $cpu  = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).Name
+    $gpus = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', '
+    $ram  = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
+    $up   = if ($os) { (Get-Date) - $os.LastBootUpTime } else { $null }
+    # the leading commas keep each label/value pair together (PowerShell would flatten them otherwise)
+    $info = @(
+        ,@('',       "OneShot v$($Config.Version)")
+        ,@('',       '-----------------')
+        ,@('User',   "$env:USERNAME @ $env:COMPUTERNAME")
+        ,@('OS',     "$($os.Caption -replace '^Microsoft ', '') ($($os.BuildNumber))")
+        ,@('CPU',    ([string]$cpu).Trim())
+        ,@('GPU',    $gpus)
+        ,@('RAM',    $(if ($ram) { '{0} GB' -f [math]::Round($ram / 1GB) } else { '' }))
+        ,@('Uptime', $(if ($up) { '{0}h {1}m' -f [int][math]::Floor($up.TotalHours), $up.Minutes } else { '' }))
+        ,@('',       'one command, fresh PC ready')
+    )
+    $title = @(
+        ' _____   __  __  ____    ____    __  __  _____   ______'
+        '/\  __`\/\ \/\ \/\  _`\ /\  _`\ /\ \/\ \/\  __`\/\__  _\'
+        '\ \ \/\ \ \ `\\ \ \ \L\_\ \,\L\_\ \ \_\ \ \ \/\ \/_/\ \/'
+        ' \ \ \ \ \ \ , ` \ \  _\L\/_\__ \\ \  _  \ \ \ \ \ \ \ \'
+        '  \ \ \_\ \ \ \`\ \ \ \L\ \/\ \L\ \ \ \ \ \ \ \_\ \ \ \ \'
+        '   \ \_____\ \_\ \_\ \____/\ `\____\ \_\ \_\ \_____\ \ \_\'
+        '    \/_____/\/_/\/_/\/___/  \/_____/\/_/\/_/\/_____/  \/_/'
+    )
+    # Rainbow gradient across the big title: each colour paints one vertical band of letters.
+    $rainbow = @('Red', 'DarkYellow', 'Yellow', 'Green', 'Cyan', 'Blue', 'Magenta')
+    $titleW  = ($title | Measure-Object -Property Length -Maximum).Maximum
+    $band    = [math]::Ceiling($titleW / $rainbow.Count)
+    Write-Host ''
+    foreach ($row in $title) {
+        Write-Host '  ' -NoNewline
+        for ($c = 0; $c -lt $rainbow.Count; $c++) {
+            $start = $c * $band
+            if ($start -ge $row.Length) { break }
+            Write-Host $row.Substring($start, [math]::Min($band, $row.Length - $start)) -NoNewline -ForegroundColor $rainbow[$c]
+        }
+        Write-Host ''
+    }
+    Write-Host ''
+    for ($i = 0; $i -lt $logo.Count; $i++) {
+        Write-Host ('  ' + $logo[$i]) -NoNewline -ForegroundColor Cyan
+        $label, $value = $info[$i]
+        if ($label) {
+            Write-Host ('{0,-7}' -f $label) -NoNewline -ForegroundColor Yellow
+            Write-Host ': ' -NoNewline -ForegroundColor DarkGray
+            if ($value.Length -gt 37) { $value = $value.Substring(0, 34) + '...' }
+            Write-Host $value
+        }
+        elseif ($i -eq 0) { Write-Host $value -ForegroundColor White }
+        else              { Write-Host $value -ForegroundColor DarkGray }
+    }
+    Write-Host ''
     Write-Log "OneShot $($Config.Version) on $($os.Caption) (build $($os.BuildNumber)) as $env:USERNAME"
     Write-Log "Log file: $LogFile"
 
@@ -966,11 +1433,16 @@
     }
 
     # --- scan the PC ---
-    Write-Log 'Scanning this PC (apps, graphics, bloatware) - takes a few seconds' STEP
-    & $State.Winget source update --disable-interactivity *> $null
-    $InstalledIds = Get-InstalledWingetIds
+    Write-Log 'Scanning this PC - this can take up to a minute the first time' STEP
+    $exportFile = Join-Path $WorkDir "export-$PID.json"
+    $exportJob  = Start-Job -ScriptBlock {
+        param($W, $Out)
+        & $W export -o $Out --accept-source-agreements --disable-interactivity *> $null
+    } -ArgumentList $State.Winget, $exportFile
+    Write-Log '  checking graphics card'
     $Gpu          = Get-GpuInfo
     $IsLaptop     = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue).Count -gt 0
+    Write-Log '  looking for bloatware'
     $Bloat        = @(Find-Bloat)
     $NvLists      = @{ GameReady = @(); Studio = @() }
     if ($Gpu.Nvidia) {
@@ -981,6 +1453,11 @@
             $NvLists.Studio    = @(Get-NvidiaDriverList -Pfid $pfid -Studio $true)
         }
     }
+    Write-Log '  checking which apps are already installed'
+    Wait-Job $exportJob -Timeout 180 | Out-Null
+    Remove-Job $exportJob -Force -ErrorAction SilentlyContinue
+    $InstalledIds       = Get-InstalledWingetIds -Tmp $exportFile
+    $State.InstalledIds = $InstalledIds
     Write-Log ("Found: {0} apps in list, {1} bloatware item(s), GPU(s): {2}" -f $Apps.Count, $Bloat.Count, (($Gpu.All | ForEach-Object { $_.Name }) -join ', '))
 
     # --- picker ---
@@ -993,6 +1470,7 @@
     }
     catch {
         $guiOk = $false
+        $State.Gui = $false
         Write-Log "Window could not open ($($_.Exception.Message)) - using text menu" WARN
         $Sel = Show-PickerConsole -Apps $Apps -Gpu $Gpu -NvLists $NvLists -Bloat $Bloat
     }
@@ -1015,10 +1493,23 @@
         Set-PowerPlan $Sel.PowerPlan
     }
 
-    # 3) apps
+    # 3) apps - Microsoft Store apps always go last
+    $isStore = { param($x) $x.PSObject.Properties['source'] -and $x.source -eq 'msstore' }
+    $Sel.Apps = @(@($Sel.Apps | Where-Object { -not (& $isStore $_) }) + @($Sel.Apps | Where-Object { & $isStore $_ }))
     if ($Sel.Apps.Count -gt 0) {
         Write-Host "`n=== Installing $($Sel.Apps.Count) app(s) ===" -ForegroundColor Cyan
+        $appNo = 0
         foreach ($a in $Sel.Apps) {
+            $appNo++
+            if ($State.Quit) { Write-Log 'Stopped by you - nothing else will be installed.' WARN; break }
+            if ($State.StoreSkip -and (& $isStore $a)) { Add-Result 'Apps' $a.name 'SKIP' 'Microsoft Store apps skipped (not signed in)'; continue }
+            $filled = [int][math]::Floor(20 * ($appNo - 1) / $Sel.Apps.Count)
+            Write-Host ("`n  [{0,2}/{1}] " -f $appNo, $Sel.Apps.Count) -NoNewline -ForegroundColor Magenta
+            Write-Host ('#' * $filled) -NoNewline -ForegroundColor Green
+            Write-Host ('-' * (20 - $filled)) -NoNewline -ForegroundColor DarkGray
+            Write-Host "  $($a.name)" -ForegroundColor White
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $State.Interactive = [bool]$Sel.Custom[$a.name]
             $scope = $null
             if ($a.PSObject.Properties['scope']) { $scope = [string]$a.scope }
             $asUser = $false
@@ -1029,15 +1520,18 @@
                 Install-GithubApp -Name $a.name -Repo $a.github -Asset $a.asset -InstallerArgs $instArgs
             }
             else {
-                Install-WingetApp -Name $a.name -Id $a.id -Scope $scope -RunAsUser $asUser
+                $source = 'winget'
+                if ($a.PSObject.Properties['source']) { $source = [string]$a.source }
+                Install-WingetApp -Name $a.name -Id $a.id -Scope $scope -RunAsUser $asUser -Source $source
             }
+            Write-Log ("  took {0:N0}s" -f $timer.Elapsed.TotalSeconds)
         }
     }
 
     # 4) graphics drivers
-    if ($Sel.NvDriver -or $Sel.NvOpenPage -or $Sel.NvApp -or $Sel.Amd -or $Sel.Intel) {
+    if (-not $State.Quit -and ($Sel.NvDriver -or $Sel.NvOpenPage -or $Sel.NvApp -or $Sel.Amd -or $Sel.Intel)) {
         Write-Host "`n=== Graphics drivers ===" -ForegroundColor Cyan
-        if ($Sel.NvDriver) { Install-NvidiaDriver -Driver $Sel.NvDriver -Clean $Sel.NvClean }
+        if ($Sel.NvDriver) { Install-NvidiaDriver -Driver $Sel.NvDriver -Clean $Sel.NvClean -Custom $Sel.NvCustom }
         elseif ($Sel.NvOpenPage) {
             Add-Result 'Drivers' 'NVIDIA driver' 'FAIL' "version list unavailable - opened NVIDIA's driver page"
             Start-Process 'https://www.nvidia.com/en-us/drivers/'
@@ -1048,7 +1542,7 @@
     }
 
     # 5) update everything (last)
-    if ($Sel.UpdateAll) {
+    if ($Sel.UpdateAll -and -not $State.Quit) {
         Write-Host "`n=== Updating all apps ===" -ForegroundColor Cyan
         Write-Log 'Running winget upgrade --all' STEP
         & $State.Winget upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
